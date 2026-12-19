@@ -51,6 +51,80 @@ except Exception as e:
     USE_FAISS = False
     print(f"FAISS index not found, using default selection ({e})")
 
+# --- Food types (built by label_food_types.py) ---
+# Maps product name -> what the food is ("tuna", "peas"), so the solver can block near-identical products
+FOOD_TYPES_PATH = os.path.join(os.path.dirname(__file__), "food_types.json")
+try:
+    with open(FOOD_TYPES_PATH, "r", encoding="utf-8") as f:
+        FOOD_TYPES: dict[str, str] = json.load(f)
+    print(f"Food types loaded — {len(FOOD_TYPES)} products, {len(set(FOOD_TYPES.values()))} types")
+except (FileNotFoundError, json.JSONDecodeError) as e:
+    FOOD_TYPES = {}
+    print(f"Food types not loaded, near-duplicate products won't be blocked ({e})")
+
+
+def _food_type(name: str) -> str:
+    """Unlabelled products count as their own type, so they're never grouped with anything."""
+    return FOOD_TYPES.get(name) or name.lower()
+
+
+# Words that describe how a food is cut or prepared, not what it is
+_FILLER_WORDS = {"fillet", "mini", "sliced", "slice", "diced", "chunk", "floret", "cooked", "portion", "piece"}
+
+
+def _singular(word: str) -> str:
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"        # berries -> berry
+    if len(word) > 4 and word.endswith("oes"):
+        return word[:-2]              # tomatoes -> tomato
+    if len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        return word[:-1]              # peas -> pea, breasts -> breast
+    return word
+
+
+def normalise_label(label: str) -> str:
+    """Spelling-proof form of a label, so 'Chicken Breasts' and 'chicken breast fillets' match."""
+    words = re.sub(r"[^a-z ]", " ", label.lower().replace("&", " and ").replace("yoghurt", "yogurt")).split()
+    words = [_singular(w) for w in words]
+    kept = [w for w in words if w not in _FILLER_WORDS]
+    return " ".join(kept or words)
+
+
+def _label_words(name: str) -> frozenset[str]:
+    return frozenset(normalise_label(_food_type(name)).split())
+
+
+# Safety net for labelling slips: same-category products whose embeddings are this similar are
+# variants of one product (pink vs red tinned salmon, breast fillets vs mini fillets). The closest
+# genuinely different foods (broccoli vs cauliflower) score about 0.88.
+NEAR_IDENTICAL = 0.95
+_INDEX_POS = {item["name"]: i for i, item in enumerate(indexed_items)} if USE_FAISS else {}
+
+
+def _same_food_pairs(names: list[str], cats: list[str]) -> list[tuple[int, int]]:
+    """
+    Index pairs in the same category that count as the same food: one label covers the other
+    ('peas' covers 'mushy peas', 'salmon' covers 'smoked salmon'), or the products are near-identical.
+    """
+    pairs = set()
+    words = [_label_words(name) for name in names]
+    for a in range(len(names)):
+        for b in range(a + 1, len(names)):
+            if cats[a] == cats[b] and (words[a] <= words[b] or words[b] <= words[a]):
+                pairs.add((a, b))
+
+    in_index = [i for i, name in enumerate(names) if name in _INDEX_POS]
+    if len(in_index) > 1:
+        vectors = np.array([faiss_index.reconstruct(_INDEX_POS[names[i]]) for i in in_index], dtype=np.float32)
+        faiss.normalize_L2(vectors)
+        similarity = vectors @ vectors.T
+        for x, a in enumerate(in_index):
+            for y in range(x + 1, len(in_index)):
+                b = in_index[y]
+                if cats[a] == cats[b] and similarity[x, y] >= NEAR_IDENTICAL:
+                    pairs.add((a, b))
+    return sorted(pairs)
+
 # --- LLM ---
 llm = ChatOpenAI(model="gpt-5.4-mini-2026-03-17", openai_api_key=OPENAI_API_KEY)
 
@@ -215,6 +289,8 @@ CATEGORY_MAX_QTY = {
     'dairy_cheese': 4, 'dairy_milk': 4, 'fruit': 6, 'other': 2,
 }
 
+MIN_DIFFERENT_VEGETABLES = 2  # real vegetables, not counting peas/beans or fruit
+
 # Tried in order until one gives a basket; protein and the budget ceiling are never loosened
 RELAX_LADDER = [
     {"label": "strict", "spend_floor": 0.85, "cal_band": (0.97, 1.03), "staple_products": 1},
@@ -294,6 +370,14 @@ def _solve_basket(items: list, cats: list, weekly_calories: int, weekly_protein:
     if staple_idx: prob += lpSum(qty[i] for i in staple_idx) >= 1
     if dairy_idx:  prob += lpSum(qty[i] for i in dairy_idx) >= 1
 
+    # Peas and beans are the cheapest way to meet the veg minimum, so require real vegetables too
+    real_veg_idx = [i for i in range(n) if cats[i] == 'vegetables']
+    prob += lpSum(picked[i] for i in real_veg_idx) >= MIN_DIFFERENT_VEGETABLES
+
+    # At most one product per food: no two brands of mushy peas, no tuna in brine + in spring water
+    for a, b in _same_food_pairs([item["name"] for item in items], cats):
+        prob += picked[a] + picked[b] <= 1
+
     # Sorted so constraint order (and the solver's tie-breaking) doesn't change between server restarts
     for cat in sorted(set(cats)):
         cat_idx = [i for i in range(n) if cats[i] == cat]
@@ -349,6 +433,10 @@ def _basket_fits(basket: list, weekly_calories: int, weekly_protein: int, budget
     if spend > budget + 1e-6 or spend < budget * rules["spend_floor"] - 1e-6:
         return False
     if len({i["name"] for i in basket}) != len(basket):
+        return False
+    if _same_food_pairs([i["name"] for i in basket], [i["lp_category"] for i in basket]):
+        return False
+    if sum(1 for i in basket if i["lp_category"] == 'vegetables') < MIN_DIFFERENT_VEGETABLES:
         return False
 
     products_per_cat: dict[str, int] = {}
@@ -506,7 +594,7 @@ def generate_basket(
     print(f"[DIFF]     Calories: {'+' if cal_diff >= 0 else ''}{cal_diff} kcal | Protein: {'+' if prot_diff >= 0 else ''}{prot_diff}g | Budget remaining: £{spend_left}")
     print(f"[BASKET]   {len(basket)} items selected")
     for item in basket:
-        print(f"  {item.get('quantity', 1)}x {item['name']} — £{item.get('subtotal_price', '?')} | {item.get('protein_g', '?')}g protein | {item.get('calories', '?')} cal")
+        print(f"  {item.get('quantity', 1)}x {item['name']} [{_food_type(item['name'])}] — £{item.get('subtotal_price', '?')} | {item.get('protein_g', '?')}g protein | {item.get('calories', '?')} cal")
     print(f"{'='*50}\n")
 
     return {
