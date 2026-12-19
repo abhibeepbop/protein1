@@ -69,7 +69,15 @@ function HomeScreen({ navigation, session }: { navigation: any; session: any }) 
       let url = `${API_URL}/generate-basket?calories=${calories}&protein=${protein}&budget=${budget}`;
       if (preferences.trim()) url += `&preferences=${encodeURIComponent(preferences.trim())}`;
       const res = await fetch(url);
-      const data = await res.json();
+      const text = await res.text();
+      let data: any = null;
+      try {
+        data = JSON.parse(text);
+      } catch {}
+      if (!res.ok || !data) {
+        setError(typeof data?.detail === 'string' ? data.detail : `Server error (${res.status}). Please try again.`);
+        return;
+      }
       navigation.navigate('Basket', { basketData: data });
     } catch (e) {
       setError('Could not reach the server. Is the backend running?');

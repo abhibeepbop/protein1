@@ -1,9 +1,9 @@
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from typing import Dict, Any, Optional
 import json
 import os
-import difflib
+import re
 import numpy as np
 import faiss
 from pulp import LpProblem, LpVariable, LpMinimize, lpSum, value, PULP_CBC_CMD, LpStatus
@@ -33,12 +33,6 @@ try:
 except FileNotFoundError:
     food_data = {"tier1": [], "tier2": [], "tier3": []}
 
-food_lookup = {
-    item["name"].lower(): item
-    for tier_items in food_data.values()
-    for item in tier_items
-}
-
 all_foods_flat = [item for tier_items in food_data.values() for item in tier_items]
 
 # --- FAISS ---
@@ -60,25 +54,27 @@ except Exception as e:
 llm = ChatOpenAI(model="gpt-5.4-mini-2026-03-17", openai_api_key=OPENAI_API_KEY)
 
 # --- Category system ---
-CATEGORY_KEYWORDS = {
-    'chicken':      ['chicken'],
-    'beef_pork':    ['beef', 'pork', 'mince', 'steak', 'lamb'],
-    'turkey':       ['turkey'],
-    'fish':         ['tuna', 'salmon', 'mackerel', 'cod', 'fish', 'sardine', 'haddock', 'prawn'],
-    'eggs':         ['egg'],
-    'peas_beans':   ['peas', 'bean', 'lentil', 'chickpea'],
-    'vegetables':   ['broccoli', 'carrot', 'spinach', 'tomato', 'cucumber', 'pepper', 'onion',
-                     'courgette', 'cabbage', 'kale', 'sweet potato', 'mixed veg', 'vegetables',
-                     'sweetcorn', 'mushroom', 'lettuce', 'celery'],
-    'oats':         ['oat', 'porridge'],
-    'rice':         ['rice'],
-    'pasta':        ['pasta', 'penne', 'spaghetti', 'macaroni', 'noodle'],
-    'bread':        ['bread', 'wrap', 'tortilla'],
-    'dairy_yogurt': ['yogurt', 'yoghurt'],
-    'dairy_cheese': ['cheese', 'cottage'],
-    'dairy_milk':   ['milk'],
-    'fruit':        ['apple', 'banana', 'berr', 'orange', 'mango', 'pineapple'],
+# First match wins: turkey and fish come before beef_pork so "turkey mince" and "tuna steak" land correctly
+CATEGORY_PATTERNS = {
+    'chicken':      r'chicken',
+    'turkey':       r'turkey',
+    'fish':         r'tuna|salmon|mackerel|cod|fish|sardine|haddock|prawn|\bbasa\b|crab|scampi|\bhake\b|pollock'
+                    r'|plaice|trout|sea ?bass|\bsquid\b|mussel|\banchov|kipper',
+    'beef_pork':    r'beef|pork|mince|steak|lamb',
+    'eggs':         r'\beggs?\b',
+    'peas_beans':   r'peas|bean|lentil|chickpea',
+    'vegetables':   r'broccoli|carrot|spinach|tomato|cucumber|pepper|onion|courgette|cabbage|kale'
+                    r'|sweet potato|mixed veg|vegetables|sweetcorn|mushroom|lettuce|celery|cauliflower',
+    'oats':         r'\boats?\b|porridge',
+    'rice':         r'rice',
+    'pasta':        r'pasta|penne|spaghetti|macaroni|noodle',
+    'bread':        r'\bbreads?\b|flatbread|wrap|tortilla',
+    'dairy_yogurt': r'yogurt|yoghurt',
+    'dairy_cheese': r'cheese|cottage',
+    'dairy_milk':   r'milk',
+    'fruit':        r'apple|banana|berr|orange|mango|pineapple',
 }
+_CATEGORY_RE = {cat: re.compile(pattern, re.IGNORECASE) for cat, pattern in CATEGORY_PATTERNS.items()}
 
 PROTEIN_CATS = {'chicken', 'beef_pork', 'turkey', 'fish', 'eggs'}
 VEG_CATS = {'vegetables', 'peas_beans', 'fruit'}
@@ -98,9 +94,8 @@ _LP_TO_FRONTEND = {
 
 
 def _get_category(name: str) -> str:
-    name_lower = name.lower()
-    for cat, keywords in CATEGORY_KEYWORDS.items():
-        if any(kw in name_lower for kw in keywords):
+    for cat, pattern in _CATEGORY_RE.items():
+        if pattern.search(name):
             return cat
     return 'other'
 
@@ -207,167 +202,208 @@ def get_candidate_foods(preferences: str) -> list:
     return combined
 
 
-def _lookup_product(name: str) -> dict | None:
-    all_keys = list(food_lookup.keys())
-    product = food_lookup.get(name.lower())
-    if not product:
-        close = difflib.get_close_matches(name.lower(), all_keys, n=1, cutoff=0.85)
-        if close:
-            product = food_lookup[close[0]]
-    return product if product and product.get("caloriesTotal", 0) > 0 else None
+# Condiments and sauces — low calorie, low protein, waste of budget
+EXCLUDE_KEYWORDS = ['mustard', 'ketchup', 'sauce', 'seasoning', 'dressing',
+                    'vinegar', 'mayo', 'syrup', 'jam', 'pickle', 'relish']
+
+# Max total quantities per LP category (prevents buying 10 chicken packs)
+CATEGORY_MAX_QTY = {
+    'chicken': 8, 'beef_pork': 6, 'turkey': 4, 'fish': 6,
+    'eggs': 4, 'peas_beans': 4, 'vegetables': 10, 'oats': 2,
+    'rice': 4, 'pasta': 4, 'bread': 3, 'dairy_yogurt': 4,
+    'dairy_cheese': 4, 'dairy_milk': 4, 'fruit': 6, 'other': 2,
+}
+
+# Tried in order until one gives a basket; protein and the budget ceiling are never loosened
+RELAX_LADDER = [
+    {"label": "strict", "spend_floor": 0.85, "cal_band": (0.97, 1.03), "staple_products": 1},
+    {"label": "no minimum spend", "spend_floor": 0.0, "cal_band": (0.97, 1.03), "staple_products": 1},
+    {"label": "two products per staple", "spend_floor": 0.0, "cal_band": (0.97, 1.03), "staple_products": 2},
+    {"label": "calories within 7%", "spend_floor": 0.0, "cal_band": (0.93, 1.07), "staple_products": 2},
+]
 
 
-def lp_select_basket(candidate_pool: list, weekly_calories: int, weekly_protein: int, budget: float) -> list:
-    """
-    Phase 1: LP selects items AND quantities from the full candidate pool.
-    qty[i] ∈ {0, 1, 2} — items with qty=0 are excluded. Never goes infeasible
-    because the LP can always satisfy constraints by picking the right mix.
-    Objective: minimise cost.
-    """
-    # Deduplicate pool by name — duplicate entries cause LP to pick the same
-    # product twice at different prices, breaking the budget constraint.
+def _max_products(cat: str, rules: dict) -> int | None:
+    """How many different products a basket may hold in this category (None = no limit)."""
+    if cat in STAPLE_CATS:
+        return rules["staple_products"]
+    if cat in ('dairy_milk', 'dairy_yogurt'):
+        return 1
+    if cat in PROTEIN_CATS:
+        return 2
+    return None
+
+
+def _prepare_pool(candidate_pool: list) -> list:
+    """Drop duplicates, unreliable nutrition, condiments and raw flour from the candidate pool."""
     seen_names: set[str] = set()
-    deduped_pool = []
+    items = []
     for item in candidate_pool:
-        if item['name'] not in seen_names:
-            seen_names.add(item['name'])
-            deduped_pool.append(item)
+        if item['name'] in seen_names or not _has_reliable_nutrition(item):
+            continue
+        seen_names.add(item['name'])
+        name = item['name'].lower()
+        if any(kw in name for kw in EXCLUDE_KEYWORDS):
+            continue
+        # Raw flour and baking mixes are the cheapest calorie source, so the solver over-picks them; flour wraps are fine
+        if re.search(r'flour|bread mix|dough mix|baking mix|batter mix', name) and not any(kw in name for kw in ('tortilla', 'wrap')):
+            continue
+        items.append(item)
+    return items
 
-    items = [item for item in deduped_pool if _has_reliable_nutrition(item)]
+
+def _solve_basket(items: list, cats: list, weekly_calories: int, weekly_protein: int,
+                  budget: float, rules: dict) -> list | None:
+    """Min-cost integer program under `rules`; returns None unless the solver proves an optimal basket."""
     n = len(items)
-    cats = [_get_category(item['name']) for item in items]
-
-    # Max total quantities per LP category (prevents buying 10 chicken packs)
-    CATEGORY_MAX_QTY = {
-        'chicken': 8, 'beef_pork': 6, 'turkey': 4, 'fish': 6,
-        'eggs': 4, 'peas_beans': 4, 'vegetables': 10, 'oats': 2,
-        'rice': 4, 'pasta': 4, 'bread': 3, 'dairy_yogurt': 4,
-        'dairy_cheese': 4, 'dairy_milk': 4, 'fruit': 6, 'other': 2,
-    }
-
-    # Exclude condiments and sauces — low calorie, low protein, waste of budget
-    EXCLUDE_KEYWORDS = ['mustard', 'ketchup', 'sauce', 'seasoning', 'dressing',
-                        'vinegar', 'mayo', 'syrup', 'jam', 'pickle', 'relish']
-    items = [item for item in items if not any(kw in item['name'].lower() for kw in EXCLUDE_KEYWORDS)]
-    cats = [_get_category(item['name']) for item in items]
-    n = len(items)
-
-    print(f"[LP] Running on pool of {n} items | targets: {weekly_calories} cal, {weekly_protein}g protein, £{budget}")
-
     prob = LpProblem("basket_select", LpMinimize)
 
-    # qty[i] ∈ {0, 1, 2} for all items
     qty = [LpVariable(f"q{i}", lowBound=0, upBound=2, cat="Integer") for i in range(n)]
+    picked = [LpVariable(f"p{i}", cat="Binary") for i in range(n)]
 
-    # Objective: minimise cost
-    prob += lpSum(items[i]["price"] * qty[i] for i in range(n))
+    spend = lpSum(items[i]["price"] * qty[i] for i in range(n))
+    calories = lpSum(items[i]["caloriesTotal"] * qty[i] for i in range(n))
+    protein = lpSum(items[i]["proteinTotal"] * qty[i] for i in range(n))
 
-    # Calorie band: 97–103% of target
-    prob += lpSum(items[i]["caloriesTotal"] * qty[i] for i in range(n)) >= weekly_calories * 0.97
-    prob += lpSum(items[i]["caloriesTotal"] * qty[i] for i in range(n)) <= weekly_calories * 1.03
+    prob += spend
 
-    # Protein: must hit target
-    prob += lpSum(items[i]["proteinTotal"] * qty[i] for i in range(n)) >= weekly_protein
+    for i in range(n):
+        prob += qty[i] <= 2 * picked[i]
+        prob += qty[i] >= picked[i]
 
-    # Budget: hard ceiling
-    prob += lpSum(items[i]["price"] * qty[i] for i in range(n)) <= budget
-
-    # Minimum spend (forces variety — can't hit 85% budget with one item)
-    prob += lpSum(items[i]["price"] * qty[i] for i in range(n)) >= budget * 0.85
+    cal_lo, cal_hi = rules["cal_band"]
+    prob += calories >= weekly_calories * cal_lo
+    prob += calories <= weekly_calories * cal_hi
+    prob += protein >= weekly_protein
+    prob += spend <= budget
+    if rules["spend_floor"]:
+        # Forces variety — can't hit the floor with one cheap item
+        prob += spend >= budget * rules["spend_floor"]
 
     # Animal protein: at least 50% of protein target from meat/fish/eggs
     animal_idx = [i for i in range(n) if cats[i] in PROTEIN_CATS]
     if animal_idx:
         prob += lpSum(items[i]["proteinTotal"] * qty[i] for i in animal_idx) >= weekly_protein * 0.5
 
-    # Variety minimums — at least some qty from each food group
-    protein_idx = [i for i in range(n) if cats[i] in PROTEIN_CATS]
-    veg_idx     = [i for i in range(n) if cats[i] in VEG_CATS]
-    staple_idx  = [i for i in range(n) if cats[i] in STAPLE_CATS]
-    dairy_idx   = [i for i in range(n) if cats[i] in DAIRY_CATS]
+    veg_idx    = [i for i in range(n) if cats[i] in VEG_CATS]
+    staple_idx = [i for i in range(n) if cats[i] in STAPLE_CATS]
+    dairy_idx  = [i for i in range(n) if cats[i] in DAIRY_CATS]
+    if animal_idx: prob += lpSum(qty[i] for i in animal_idx) >= 3
+    if veg_idx:    prob += lpSum(qty[i] for i in veg_idx) >= 4
+    if staple_idx: prob += lpSum(qty[i] for i in staple_idx) >= 1
+    if dairy_idx:  prob += lpSum(qty[i] for i in dairy_idx) >= 1
 
-    if protein_idx: prob += lpSum(qty[i] for i in protein_idx) >= 3
-    if veg_idx:     prob += lpSum(qty[i] for i in veg_idx) >= 2
-    if staple_idx:  prob += lpSum(qty[i] for i in staple_idx) >= 1
-    if dairy_idx:   prob += lpSum(qty[i] for i in dairy_idx) >= 1
-
-    # Per-category max quantities
-    for cat, max_qty in CATEGORY_MAX_QTY.items():
+    # Sorted so constraint order (and the solver's tie-breaking) doesn't change between server restarts
+    for cat in sorted(set(cats)):
         cat_idx = [i for i in range(n) if cats[i] == cat]
-        if cat_idx:
-            prob += lpSum(qty[i] for i in cat_idx) <= max_qty
+        if cat in CATEGORY_MAX_QTY:
+            prob += lpSum(qty[i] for i in cat_idx) <= CATEGORY_MAX_QTY[cat]
+        max_products = _max_products(cat, rules)
+        if max_products is not None:
+            prob += lpSum(picked[i] for i in cat_idx) <= max_products
 
     prob.solve(PULP_CBC_CMD(msg=0))
-    status = LpStatus[prob.status]
-    print(f"[LP] Status: {status}")
+    if LpStatus[prob.status] != "Optimal":
+        return None
 
     basket = []
     for i, item in enumerate(items):
         q = int(round(value(qty[i])))
         if q > 0:
             basket.append({**item, "quantity": q, "lp_category": cats[i]})
-
-    # Dedup: for single-item categories, keep only the highest-qty item
-    DEDUP_CATS = {'oats', 'rice', 'pasta', 'bread', 'dairy_milk', 'dairy_yogurt'}
-    seen_dedup: dict[str, dict] = {}
-    for item in basket:
-        cat = item["lp_category"]
-        if cat not in DEDUP_CATS:
-            continue
-        prev = seen_dedup.get(cat)
-        if prev is None:
-            seen_dedup[cat] = item
-        elif item["quantity"] > prev["quantity"] or (
-            item["quantity"] == prev["quantity"]
-            and item.get("proteinTotal", 0) > prev.get("proteinTotal", 0)
-        ):
-            prev["quantity"] = 0  # old winner loses
-            seen_dedup[cat] = item
-        else:
-            item["quantity"] = 0  # current item loses
-
-    basket = [item for item in basket if item.get("quantity", 0) > 0]
-
-    print(f"[LP] Selected {len(basket)} items (after dedup)")
     return basket
 
 
-def ai_curate_basket(lp_basket: list, candidate_pool: list, preferences: str) -> list:
+def lp_select_basket(candidate_pool: list, weekly_calories: int, weekly_protein: int,
+                     budget: float) -> tuple[list, dict] | tuple[None, None]:
     """
-    Phase 2: AI swaps up to 30% of items to match user preferences.
-    Quantities are fixed — only item identity can change.
-    Same-category swaps only.
+    Phase 1: pick items and quantities at minimum cost. Tries RELAX_LADDER in order
+    and returns (basket, rules used), or (None, None) if no rule set can be met.
+    """
+    items = _prepare_pool(candidate_pool)
+    cats = [_get_category(item['name']) for item in items]
+    print(f"[LP] Running on pool of {len(items)} items | targets: {weekly_calories} cal, {weekly_protein}g protein, £{budget}")
+
+    for rules in RELAX_LADDER:
+        basket = _solve_basket(items, cats, weekly_calories, weekly_protein, budget, rules)
+        if basket is not None:
+            print(f"[LP] Optimal with rules '{rules['label']}' — {len(basket)} items")
+            return basket, rules
+        print(f"[LP] Infeasible with rules '{rules['label']}'")
+    return None, None
+
+
+def _basket_fits(basket: list, weekly_calories: int, weekly_protein: int, budget: float, rules: dict) -> bool:
+    """Check a basket against the same guarantees the solver enforced under `rules`."""
+    calories = sum(i["caloriesTotal"] * i["quantity"] for i in basket)
+    protein = sum(i["proteinTotal"] * i["quantity"] for i in basket)
+    spend = sum(i["price"] * i["quantity"] for i in basket)
+    animal = sum(i["proteinTotal"] * i["quantity"] for i in basket if i["lp_category"] in PROTEIN_CATS)
+
+    cal_lo, cal_hi = rules["cal_band"]
+    if not weekly_calories * cal_lo <= calories <= weekly_calories * cal_hi:
+        return False
+    if protein < weekly_protein or animal < weekly_protein * 0.5:
+        return False
+    if spend > budget + 1e-6 or spend < budget * rules["spend_floor"] - 1e-6:
+        return False
+    if len({i["name"] for i in basket}) != len(basket):
+        return False
+
+    products_per_cat: dict[str, int] = {}
+    qty_per_cat: dict[str, int] = {}
+    for i in basket:
+        cat = i["lp_category"]
+        products_per_cat[cat] = products_per_cat.get(cat, 0) + 1
+        qty_per_cat[cat] = qty_per_cat.get(cat, 0) + i["quantity"]
+    for cat, count in products_per_cat.items():
+        max_products = _max_products(cat, rules)
+        if max_products is not None and count > max_products:
+            return False
+        if qty_per_cat[cat] > CATEGORY_MAX_QTY.get(cat, qty_per_cat[cat]):
+            return False
+    return True
+
+
+def ai_curate_basket(lp_basket: list, candidate_pool: list, preferences: str, weekly_calories: int,
+                     weekly_protein: int, budget: float, rules: dict) -> list:
+    """
+    Phase 2: AI swaps up to 30% of protein items to match user preferences.
+    Quantities are fixed. A swap is only kept if the basket still meets every guarantee.
     """
     if not preferences or not preferences.strip():
         return lp_basket
 
     max_swaps = max(1, int(len(lp_basket) * 0.3))
-
     basket_names = {item["name"] for item in lp_basket}
-    basket_cats = {item.get("lp_category", "other") for item in lp_basket}
 
-    # Only allow swaps within protein categories — swapping staples (bread, flour,
-    # rice) destroys the LP's calorie guarantee since calorie density varies wildly.
-    # Protein items (chicken, beef, fish) have similar cal/pack profiles so swaps
-    # don't move the calorie total significantly.
-    swappable_cats = PROTEIN_CATS & basket_cats
+    # Only protein items are swapped: staples vary too much in calories per pack
+    swappable = [item for item in lp_basket if item["lp_category"] in PROTEIN_CATS]
 
-    # Build swap alternatives: pool items not in basket, protein categories only
+    def replace(basket: list, old: dict, new: dict) -> list:
+        swapped = {**new, "quantity": old["quantity"], "lp_category": old["lp_category"]}
+        return [swapped if item is old else item for item in basket]
+
+    # Offer only products that could replace at least one same-category item without breaking a guarantee
     alternatives: dict[str, list] = {}
-    for item in candidate_pool:
-        if not _has_reliable_nutrition(item):
-            continue
+    offered: dict[str, dict] = {}
+    for item in _prepare_pool(candidate_pool):
         cat = _get_category(item["name"])
-        if cat in swappable_cats and item["name"] not in basket_names:
-            if cat not in alternatives:
-                alternatives[cat] = []
-            if len(alternatives[cat]) < 8:
-                alternatives[cat].append({"name": item["name"], "price": round(item["price"], 2)})
+        if item["name"] in basket_names or cat not in PROTEIN_CATS or len(alternatives.get(cat, [])) >= 8:
+            continue
+        if any(old["lp_category"] == cat and _basket_fits(replace(lp_basket, old, item), weekly_calories,
+                                                           weekly_protein, budget, rules)
+               for old in swappable):
+            alternatives.setdefault(cat, []).append({"name": item["name"], "price": round(item["price"], 2)})
+            offered[item["name"]] = item
+
+    if not alternatives:
+        print("[AI] No swap would keep the basket within its targets — skipping")
+        return lp_basket
 
     basket_summary = [
-        {"name": item["name"], "quantity": item["quantity"], "category": item.get("lp_category", "other")}
-        for item in lp_basket
-        if item.get("lp_category", "other") in swappable_cats
+        {"name": item["name"], "quantity": item["quantity"], "category": item["lp_category"]}
+        for item in swappable
     ]
 
     messages = [
@@ -379,7 +415,7 @@ User preferences: {preferences.strip()}
 
 Swap up to {max_swaps} items to better match preferences.
 Rules:
-- Same category only (chicken -> chicken, veg -> veg, etc.)
+- Same category only (chicken -> chicken, fish -> fish, etc.)
 - Replacement must come from the alternatives list below
 - Never change quantities
 
@@ -390,29 +426,35 @@ Output JSON: {{"swaps": [{{"from": "exact item name", "to": "exact item name"}}]
 If no swaps needed: {{"swaps": []}}"""),
     ]
 
-    parser = JsonOutputParser()
-    result = parser.parse(llm.invoke(messages).content)
+    try:
+        result = JsonOutputParser().parse(llm.invoke(messages).content)
+        swaps = [
+            s for s in result.get("swaps", [])
+            if isinstance(s, dict) and isinstance(s.get("from"), str) and isinstance(s.get("to"), str)
+        ][:max_swaps]
+    except Exception as e:
+        print(f"[AI] Curation failed, keeping solver basket: {e}")
+        return lp_basket
+    print(f"[AI] {len(swaps)} swap(s) proposed: {[(s.get('from'), '->', s.get('to')) for s in swaps]}")
 
-    swaps = result.get("swaps", [])[:max_swaps]
-    print(f"[AI] {len(swaps)} swap(s): {[(s['from'], '->', s['to']) for s in swaps]}")
+    basket = lp_basket
+    for s in swaps:
+        old = next((item for item in basket if item["name"] == s.get("from")), None)
+        new = offered.get(s.get("to"))
+        if old is None or new is None:
+            print(f"[AI] Rejected {s.get('from')} → {s.get('to')}: not in basket / not an offered alternative")
+            continue
+        if _get_category(new["name"]) != old["lp_category"] or new["name"] in {i["name"] for i in basket}:
+            print(f"[AI] Rejected {old['name']} → {new['name']}: different category or already in basket")
+            continue
+        trial = replace(basket, old, new)
+        if not _basket_fits(trial, weekly_calories, weekly_protein, budget, rules):
+            print(f"[AI] Rejected {old['name']} → {new['name']}: would break calorie/protein/budget targets")
+            continue
+        basket = trial
+        print(f"[AI] Swapped: {old['name']} → {new['name']}")
 
-    swap_map = {s["from"]: s["to"] for s in swaps}
-    new_basket = []
-    for item in lp_basket:
-        if item["name"] in swap_map:
-            new_name = swap_map[item["name"]]
-            new_product = _lookup_product(new_name)
-            if new_product:
-                cat = _get_category(new_name)
-                new_basket.append({**item, "name": new_name, "lp_category": cat})
-                print(f"[AI] Swapped: {item['name']} → {new_name}")
-            else:
-                print(f"[AI] Swap target '{new_name}' not found in DB — keeping original")
-                new_basket.append(item)
-        else:
-            new_basket.append(item)
-
-    return new_basket
+    return basket
 
 
 @app.get("/generate-basket")
@@ -426,38 +468,25 @@ def generate_basket(
     weekly_calories = calories * 7
     weekly_protein = protein * 7
 
-    # Phase 1: get candidate pool
     candidate_pool = get_candidate_foods(preferences or "")
 
-    # Phase 2: LP selects items and quantities
-    basket = lp_select_basket(candidate_pool, weekly_calories, weekly_protein, budget)
+    basket, rules = lp_select_basket(candidate_pool, weekly_calories, weekly_protein, budget)
+    if basket is None:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Couldn't build a basket with {calories} calories and {protein}g protein a day "
+                   f"for £{budget:,.2f} a week. Try a higher budget or different calorie/protein targets.",
+        )
 
-    # Phase 3: AI curates (swaps up to 30% for preferences)
-    basket = ai_curate_basket(basket, candidate_pool, preferences or "")
+    basket = ai_curate_basket(basket, candidate_pool, preferences or "", weekly_calories, weekly_protein, budget, rules)
 
-    # Enrich with real DB prices and nutrition
-    all_lookup_keys = list(food_lookup.keys())
+    # Use the same price and nutrition the solver used, so totals match what was optimised
     for item in basket:
-        name_lower = item["name"].lower()
-        product = food_lookup.get(name_lower)
-        if not product:
-            close = difflib.get_close_matches(name_lower, all_lookup_keys, n=1, cutoff=0.85)
-            if close:
-                product = food_lookup[close[0]]
-
-        qty = item.get("quantity", 1)
-        lp_cat = item.get("lp_category", "other")
-        item["category"] = _LP_TO_FRONTEND.get(lp_cat, "staples")
-
-        if product:
-            item["subtotal_price"] = round(product["price"] * qty, 2)
-            item["protein_g"] = round(product["proteinTotal"] * qty, 1)
-            item["calories"] = round(product["caloriesTotal"] * qty)
-        else:
-            print(f"[LOOKUP MISS] '{item['name']}' — nutrition will be null")
-            item["subtotal_price"] = None
-            item["protein_g"] = None
-            item["calories"] = None
+        qty = item["quantity"]
+        item["category"] = _LP_TO_FRONTEND.get(item["lp_category"], "staples")
+        item["subtotal_price"] = round(item["price"] * qty, 2)
+        item["protein_g"] = round(item["proteinTotal"] * qty, 1)
+        item["calories"] = round(item["caloriesTotal"] * qty)
 
     # Recalculate totals
     totals = {
@@ -488,6 +517,7 @@ def generate_basket(
         "ai_selection": {
             "basket": basket,
             "totals": totals,
+            "rules": rules["label"],
             "comparison": {
                 "calories_diff": f"{'+' if cal_diff >= 0 else ''}{cal_diff} kcal",
                 "protein_diff": f"{'+' if prot_diff >= 0 else ''}{prot_diff}g",
