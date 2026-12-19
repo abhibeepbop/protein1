@@ -1,6 +1,26 @@
 import React, { useState } from 'react';
 import { View, Text, TouchableOpacity, ScrollView, SafeAreaView, ActivityIndicator, Modal, TextInput, KeyboardAvoidingView, Platform } from 'react-native';
 import { supabase } from './lib/supabase';
+import { API_URL } from './lib/config';
+
+type SaveReport = { ok: boolean; name: string; items: number; total_spend: number; error?: string };
+
+// Saves go straight to Supabase, so report each attempt to the backend to show up in Railway logs.
+// Fire-and-forget: a failed report must never affect the save itself.
+function reportSave(report: SaveReport) {
+  fetch(`${API_URL}/log/save`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...report, name: report.name.slice(0, 80), error: (report.error ?? '').slice(0, 300) }),
+  }).catch(() => {});
+}
+
+function describeError(e: unknown): string {
+  if (e && typeof e === 'object' && 'message' in e && typeof (e as any).message === 'string') {
+    return (e as any).message;
+  }
+  return String(e);
+}
 
 type Category = 'meat_poultry' | 'fruits_veg' | 'staples' | 'dairy';
 
@@ -54,15 +74,17 @@ export default function Basket({ navigation, route }: { navigation: any; route: 
     setNameModalVisible(false);
     setSaveError(null);
     setSaving(true);
+    const name = basketName.trim() || dateStr;
+    const report = { name, items: basket.length, total_spend: totals.total_spend };
     try {
       const { data: { user } } = await supabase.auth.getUser();
-      if (!user) return;
+      if (!user) throw new Error('You need to be signed in to save baskets');
 
       const { data: basketRow, error: basketError } = await supabase
         .from('baskets')
         .insert({
           user_id: user.id,
-          name: basketName.trim() || dateStr,
+          name,
           calories_target: basketData.user_targets.weekly_calories,
           protein_target: basketData.user_targets.weekly_protein,
           budget: basketData.user_targets.budget,
@@ -89,9 +111,12 @@ export default function Basket({ navigation, route }: { navigation: any; route: 
       if (itemsError) throw itemsError;
 
       setSaved(true);
+      reportSave({ ok: true, ...report });
     } catch (e) {
+      const message = describeError(e);
       console.error('Save failed:', e);
-      setSaveError('Save failed — please try again');
+      setSaveError(`Save failed: ${message}`);
+      reportSave({ ok: false, ...report, error: message });
     } finally {
       setSaving(false);
     }

@@ -7,6 +7,7 @@ import { NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import { Session } from '@supabase/supabase-js';
 import { supabase } from './lib/supabase';
+import { API_URL } from './lib/config';
 import Basket from './basket';
 import AuthScreen from './screens/AuthScreen';
 import SavedBasketsScreen from './screens/SavedBasketsScreen';
@@ -47,8 +48,6 @@ export default function App() {
     </NavigationContainer>
   );
 }
-
-const API_URL = 'https://protein1-production.up.railway.app';
 
 function HomeScreen({ navigation, session }: { navigation: any; session: any }) {
   const [calories, setCalories] = useState('');

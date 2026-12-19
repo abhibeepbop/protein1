@@ -1,5 +1,6 @@
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
 from typing import Dict, Any, Optional
 import json
 import os
@@ -525,6 +526,29 @@ def generate_basket(
             },
         },
     }
+
+
+class SaveEvent(BaseModel):
+    ok: bool
+    name: str = Field("", max_length=80)
+    items: int = Field(0, ge=0, le=500)
+    total_spend: float = Field(0, ge=0, le=100000)
+    error: str = Field("", max_length=300)
+
+
+def _one_line(text: str) -> str:
+    """Keep client text on a single log line."""
+    return re.sub(r"[\r\n\t]+", " ", text).strip()
+
+
+@app.post("/log/save")
+def log_save(event: SaveEvent):
+    """The app saves straight to Supabase, so it reports each save attempt here to show up in Railway logs."""
+    if event.ok:
+        print(f"[SAVE] ok | name: '{_one_line(event.name)}' | {event.items} items | £{event.total_spend:.2f}")
+    else:
+        print(f"[SAVE] FAILED | name: '{_one_line(event.name)}' | {event.items} items | error: {_one_line(event.error)}")
+    return {"logged": True}
 
 
 @app.get("/")
