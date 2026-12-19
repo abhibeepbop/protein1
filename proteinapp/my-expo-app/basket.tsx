@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { View, Text, TouchableOpacity, ScrollView, SafeAreaView, ActivityIndicator } from 'react-native';
+import { View, Text, TouchableOpacity, ScrollView, SafeAreaView, ActivityIndicator, Modal, TextInput, KeyboardAvoidingView, Platform } from 'react-native';
 import { supabase } from './lib/supabase';
 
 type Category = 'meat_poultry' | 'fruits_veg' | 'staples' | 'dairy';
@@ -32,7 +32,7 @@ const CATEGORY_LABELS: Record<Category, string> = {
 const CATEGORY_ORDER: Category[] = ['meat_poultry', 'fruits_veg', 'staples', 'dairy'];
 
 export default function Basket({ navigation, route }: { navigation: any; route: any }) {
-  const { basketData }: { basketData: BasketData } = route.params;
+  const { basketData, alreadySaved }: { basketData: BasketData; alreadySaved?: boolean } = route.params;
   const basket = basketData.ai_selection.basket;
   const totals = basketData.ai_selection.totals;
 
@@ -40,10 +40,19 @@ export default function Basket({ navigation, route }: { navigation: any; route: 
   const toggle = (i: number) => setChecked(prev => ({ ...prev, [i]: !prev[i] }));
 
   const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState(alreadySaved ?? false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [nameModalVisible, setNameModalVisible] = useState(false);
+  const [basketName, setBasketName] = useState('');
+
+  const handleSavePress = () => {
+    setBasketName('');
+    setNameModalVisible(true);
+  };
 
   const handleSave = async () => {
+    setNameModalVisible(false);
+    setSaveError(null);
     setSaving(true);
     try {
       const { data: { user } } = await supabase.auth.getUser();
@@ -53,6 +62,7 @@ export default function Basket({ navigation, route }: { navigation: any; route: 
         .from('baskets')
         .insert({
           user_id: user.id,
+          name: basketName.trim() || dateStr,
           calories_target: basketData.user_targets.weekly_calories,
           protein_target: basketData.user_targets.weekly_protein,
           budget: basketData.user_targets.budget,
@@ -104,6 +114,31 @@ export default function Basket({ navigation, route }: { navigation: any; route: 
 
   return (
     <SafeAreaView style={{ flex: 1, backgroundColor: '#272727' }}>
+      <Modal visible={nameModalVisible} transparent animationType="fade" onRequestClose={() => setNameModalVisible(false)}>
+        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : 'height'} style={{ flex: 1, justifyContent: 'center', alignItems: 'center', backgroundColor: 'rgba(0,0,0,0.6)', paddingHorizontal: 32 }}>
+          <View style={{ backgroundColor: '#2a2a2a', borderRadius: 20, padding: 24, width: '100%' }}>
+            <Text style={{ fontFamily: 'Funnel_Display', color: 'white', fontSize: 17, fontWeight: 'bold', marginBottom: 16 }}>Name this basket</Text>
+            <TextInput
+              style={{ backgroundColor: '#363636', borderRadius: 12, paddingHorizontal: 14, paddingVertical: 12, color: 'white', fontFamily: 'Funnel_Display', fontSize: 14, marginBottom: 20 }}
+              placeholder={dateStr}
+              placeholderTextColor="#666"
+              value={basketName}
+              onChangeText={setBasketName}
+              maxLength={60}
+              autoFocus
+            />
+            <View style={{ flexDirection: 'row', gap: 10 }}>
+              <TouchableOpacity onPress={() => setNameModalVisible(false)} style={{ flex: 1, backgroundColor: '#363636', borderRadius: 12, paddingVertical: 12, alignItems: 'center' }}>
+                <Text style={{ fontFamily: 'Funnel_Display', color: '#aaa', fontSize: 14 }}>cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={handleSave} style={{ flex: 1, backgroundColor: '#E85D5D', borderRadius: 12, paddingVertical: 12, alignItems: 'center' }}>
+                <Text style={{ fontFamily: 'Funnel_Display', color: 'white', fontSize: 14 }}>save</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
       {/* Header */}
       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingTop: 16, paddingBottom: 12 }}>
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -112,7 +147,7 @@ export default function Basket({ navigation, route }: { navigation: any; route: 
           </Text>
         </View>
         <TouchableOpacity
-          onPress={handleSave}
+          onPress={handleSavePress}
           disabled={saving || saved}
           style={{ backgroundColor: saved ? '#2e7d32' : '#E85D5D', borderRadius: 20, paddingHorizontal: 16, paddingVertical: 8, minWidth: 90, alignItems: 'center' }}
         >

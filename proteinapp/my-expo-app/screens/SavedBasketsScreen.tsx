@@ -15,6 +15,7 @@ type SavedBasketItem = {
 type SavedBasket = {
   id: string;
   created_at: string;
+  name: string | null;
   calories_target: number;
   protein_target: number;
   budget: number;
@@ -73,7 +74,7 @@ export default function SavedBasketsScreen({ navigation }: { navigation: any }) 
         },
       },
     };
-    navigation.navigate('Basket', { basketData });
+    navigation.navigate('Basket', { basketData, alreadySaved: true });
   };
 
   const formatDate = (iso: string) => {
@@ -108,7 +109,7 @@ export default function SavedBasketsScreen({ navigation }: { navigation: any }) 
                 >
                   <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
                     <Text style={{ fontFamily: 'Funnel_Display', color: 'white', fontSize: 15, fontWeight: 'bold' }}>
-                      {formatDate(basket.created_at)}
+                      {basket.name || formatDate(basket.created_at)}
                     </Text>
                     <Text style={{ color: '#888', fontSize: 12 }}>{expanded ? '▲' : '▼'}</Text>
                   </View>
